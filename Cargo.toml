@@ -3,7 +3,7 @@ name = "xmip-core-archive-mariadb"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-repository = "https://github.com/IlleNilsson/xmip-core-archive-mariadb"
+repository = "https://github.com/xmip-io/xmip-core-archive-mariadb"
 description = "MariaDB archive target: one item is one row of an archive table. A xmip-core-archive technology."
 publish.workspace = true
 
