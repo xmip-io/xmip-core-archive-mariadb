@@ -14,9 +14,13 @@
 //! would take it for text, `archived_at` as a `DATETIME` literal in UTC,
 //! and the new row's id asked for afterwards with [`LAST_INSERT_ID`] on
 //! the connection that inserted. The connection is
-//! `xmip-core-library-mariadb`'s — the text protocol with the native
-//! password, the one protocol the `MariaDB` transport speaks too. The table is
-//! the operator's to create; this is the shape it is written for:
+//! `xmip-core-library-mariadb`'s — the text protocol, the one protocol the
+//! `MariaDB` transport speaks too — logged in with no secret, the empty
+//! answer an account without a password takes. A password is said by a login
+//! plugin's presenter alone, each in its mechanism's module (ADR-0068,
+//! amendment 2026-12-04), and the archive capability is handed none: one
+//! given is refused in words, never sent. The table is the operator's to
+//! create; this is the shape it is written for:
 //!
 //! ```sql
 //! CREATE TABLE archive (
@@ -33,7 +37,7 @@
 
 use archive::ArchiveError;
 use archive::sql::{Database, Row, Server, first_cell};
-use mariadb::{Client, Logon, NativePassword};
+use mariadb::{Client, Logon, NoSecret};
 use sql::{Dialect, MARIADB};
 
 /// The statement that asks for the id the last insert on this connection
@@ -59,12 +63,22 @@ impl Database for MariaDb {
         *client.dialect()
     }
 
+    /// With no secret; a password is refused, never sent.
     fn connect(server: &Server) -> Result<Client, ArchiveError> {
+        if server
+            .password
+            .as_deref()
+            .is_some_and(|password| !password.is_empty())
+        {
+            return Err(ArchiveError::caused_by(
+                "a MariaDB archive's password is said by a login plugin's presenter, and \
+                 the archive is handed none",
+            ));
+        }
         let logon = Logon {
             user: &server.user,
-            password: server.password.as_deref().unwrap_or_default(),
             database: &server.database,
-            plugins: &[&NativePassword],
+            authentication: &NoSecret,
             guard: None,
         };
         Client::connect(&server.address, &logon, server.timeout).map_err(ArchiveError::caused_by)
@@ -91,19 +105,16 @@ mod tests {
     use archive::fixture::{item, secs};
     use archive::sql::{SqlArchive, insert_sql, item_from_row, select_sql};
     use archive::{ArchiveItem, ArchiveReceipt, ArchiveStore, metadata};
+    use mariadb::fixture::{Account, CLEAR};
     use mariadb::{Answer, Event, Expecting, Session};
     use std::net::TcpListener;
     use std::thread::JoinHandle;
 
-    /// A far end that serves `connections` clients in turn, demanding
-    /// `password` for user `xmip`: any INSERT is completed, the id question
-    /// is answered with 41, any other SELECT with the canned row for `held`,
-    /// and every statement is reported back.
-    fn far_end(
-        password: &'static str,
-        held: &ArchiveItem,
-        connections: usize,
-    ) -> (String, JoinHandle<Vec<Event>>) {
+    /// A far end that serves `connections` clients in turn, admitting
+    /// `xmip`, an account without a password: any INSERT is completed, the id
+    /// question is answered with 41, any other SELECT with the canned row for
+    /// `held`, and every statement is reported back.
+    fn far_end(held: &ArchiveItem, connections: usize) -> (String, JoinHandle<Vec<Event>>) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
         let address = listener.local_addr().expect("address").to_string();
         let row = [
@@ -117,7 +128,12 @@ mod tests {
             for _ in 0..connections {
                 let (stream, _) = listener.accept().expect("accept");
                 stream.set_read_timeout(Some(secs(2))).expect("timeout");
-                let expected = Expecting::new("xmip", password, &NativePassword);
+                let account = Account {
+                    user: "xmip",
+                    password: "",
+                    offered: &[CLEAR],
+                };
+                let expected = Expecting::new(&account);
                 let Ok(session) = Session::accept(stream, &expected) else {
                     continue;
                 };
@@ -206,9 +222,8 @@ mod tests {
     #[test]
     fn an_archived_item_is_one_insert_and_its_receipt_names_the_row() {
         let original = item("json#1");
-        let (address, far_end) = far_end("secret", &original, 1);
+        let (address, far_end) = far_end(&original, 1);
         let store = SqlArchive::<MariaDb>::new(address.clone(), "orders", "xmip")
-            .with_password("secret")
             .with_table("audit.archive")
             .timing_out_after(secs(2));
         let receipt = store.archive(original.clone()).expect("archive");
@@ -234,7 +249,7 @@ mod tests {
     #[test]
     fn the_row_restores_the_item_over_a_second_connection() {
         let original = item("json#2");
-        let (address, far_end) = far_end("", &original, 2);
+        let (address, far_end) = far_end(&original, 2);
         let store = SqlArchive::<MariaDb>::new(address, "orders", "xmip").timing_out_after(secs(2));
         let receipt = store.archive(original.clone()).expect("archive");
         let restored = store.restore(&receipt).expect("restore");
@@ -251,13 +266,22 @@ mod tests {
         );
     }
 
+    /// A password is refused before anything is sent, since no presenter is
+    /// handed in to say it; a user the far end does not know is refused by
+    /// it.
     #[test]
-    fn a_wrong_password_and_a_wrong_receipt_are_refused() {
-        let (address, far_end) = far_end("secret", &item("json#3"), 1);
-        let store = SqlArchive::<MariaDb>::new(address, "orders", "xmip")
-            .with_password("wrong")
-            .timing_out_after(secs(2));
-        let refused = store.archive(item("json#3")).expect_err("wrong password");
+    fn a_password_an_unknown_user_and_a_wrong_receipt_are_refused() {
+        let (address, far_end) = far_end(&item("json#3"), 1);
+        let unsaid = SqlArchive::<MariaDb>::new(address.clone(), "orders", "xmip")
+            .with_password("secret")
+            .timing_out_after(secs(2))
+            .archive(item("json#3"))
+            .expect_err("a password");
+        assert!(unsaid.message.contains("handed none"), "{unsaid}");
+        assert!(!unsaid.message.contains("secret"), "{unsaid}");
+        let store =
+            SqlArchive::<MariaDb>::new(address, "orders", "nobody").timing_out_after(secs(2));
+        let refused = store.archive(item("json#3")).expect_err("an unknown user");
         assert!(refused.message.contains("1045"), "{refused}");
         far_end.join().expect("thread");
         for location in [
