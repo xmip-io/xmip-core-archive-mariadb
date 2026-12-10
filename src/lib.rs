@@ -46,6 +46,7 @@ use sql::{Dialect, MARIADB};
 pub const LAST_INSERT_ID: &str = "SELECT LAST_INSERT_ID()";
 
 /// What `MariaDB` does its own way.
+#[derive(Debug)]
 pub struct MariaDb;
 
 impl Database for MariaDb {
@@ -202,7 +203,7 @@ mod tests {
             Some(metadata::encode(&original.metadata)),
         ];
         assert_eq!(
-            item_from_row::<MariaDb>(&hex, "here").expect("row"),
+            item_from_row::<MariaDb>(hex, "here").expect("row"),
             original
         );
         let text = vec![
@@ -211,7 +212,7 @@ mod tests {
             Some("plain".to_string()),
             Some(String::new()),
         ];
-        let refused = item_from_row::<MariaDb>(&text, "here").expect_err("not bytes");
+        let refused = item_from_row::<MariaDb>(text, "here").expect_err("not bytes");
         assert!(
             refused.message.contains("binary form"),
             "{}",
@@ -226,7 +227,7 @@ mod tests {
         let store = SqlArchive::<MariaDb>::new(address.clone(), "orders", "xmip")
             .with_table("audit.archive")
             .timing_out_after(secs(2));
-        let receipt = store.archive(original.clone()).expect("archive");
+        let receipt = store.archive(original).expect("archive");
         assert_eq!(
             receipt.location,
             format!("mariadb://{address}/orders/audit.archive?id=41")
